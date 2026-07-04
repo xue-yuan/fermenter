@@ -1,0 +1,9 @@
+# Swift Package Manager build directory
+.build/
+
+# macOS system files
+.DS_Store
+
+# Temporary files
+*.swp
+*~
