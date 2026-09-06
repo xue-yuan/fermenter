@@ -4,6 +4,8 @@ public struct DashboardView: View {
     @ObservedObject var manager: BrewServiceManager
     @State private var selectedServiceID: String?
     @State private var logLines: [LogLine] = []
+    @State private var pausedBuffer: [LogLine] = []
+    @State private var logSource: LogSource = .stdout
     @State private var logSearchText = ""
     @State private var isLogStreamingPaused = false
     @State private var autoScroll = true
@@ -25,6 +27,55 @@ public struct DashboardView: View {
         let id = UUID()
         let text: String
         let timestamp = Date()
+    }
+
+    enum LogSource: String, CaseIterable, Identifiable {
+        case stdout
+        case stderr
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .stdout: return "Stdout"
+            case .stderr: return "Stderr"
+            }
+        }
+    }
+
+    private static let maxLogLines = 1000
+
+    private func logPath(for service: BrewService) -> String? {
+        switch logSource {
+        case .stdout: return service.stdoutLogPath
+        case .stderr: return service.stderrLogPath
+        }
+    }
+
+    private func appendLogLine(_ line: LogLine) {
+        // While paused, keep buffering so nothing is lost on resume.
+        if isLogStreamingPaused {
+            pausedBuffer.append(line)
+            if pausedBuffer.count > Self.maxLogLines {
+                pausedBuffer.removeFirst(pausedBuffer.count - Self.maxLogLines)
+            }
+        } else {
+            logLines.append(line)
+            trimLogLines()
+        }
+    }
+
+    private func flushPausedBuffer() {
+        guard !pausedBuffer.isEmpty else { return }
+        logLines.append(contentsOf: pausedBuffer)
+        pausedBuffer.removeAll()
+        trimLogLines()
+    }
+
+    private func trimLogLines() {
+        if logLines.count > Self.maxLogLines {
+            logLines.removeFirst(logLines.count - Self.maxLogLines)
+        }
     }
 
     public init(manager: BrewServiceManager) {
@@ -141,7 +192,7 @@ public struct DashboardView: View {
                     .buttonStyle(.plain)
                     .foregroundColor(.green)
                     .help("Start All Services")
-                    .disabled(manager.isRefreshing)
+                    .disabled(manager.isWorking)
 
                     Button(action: {
                         Task { await manager.stopAll() }
@@ -151,7 +202,7 @@ public struct DashboardView: View {
                     .buttonStyle(.plain)
                     .foregroundColor(.red)
                     .help("Stop All Services")
-                    .disabled(manager.isRefreshing)
+                    .disabled(manager.isWorking)
 
                     Button(action: {
                         Task { await manager.refreshServices() }
@@ -160,11 +211,11 @@ public struct DashboardView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Refresh Status")
-                    .disabled(manager.isRefreshing)
+                    .disabled(manager.isWorking)
 
                     Spacer()
 
-                    if manager.isRefreshing {
+                    if manager.isWorking {
                         ProgressView()
                             .controlSize(.small)
                     }
@@ -283,8 +334,9 @@ public struct DashboardView: View {
                     }
                 }
                 .navigationTitle(service.name)
-                .task(id: service.id) {
+                .task(id: "\(service.id)#\(logSource.rawValue)") {
                     logLines.removeAll()
+                    pausedBuffer.removeAll()
 
                     configText = ""
                     originalConfigText = ""
@@ -298,7 +350,7 @@ public struct DashboardView: View {
                         selectedConfigPath = ""
                     }
 
-                    guard let logPath = service.stdoutLogPath else {
+                    guard let path = logPath(for: service) else {
                         logLines.append(
                             LogLine(
                                 text:
@@ -307,13 +359,8 @@ public struct DashboardView: View {
                         return
                     }
 
-                    for await line in LogStreamer.streamLogs(from: logPath) {
-                        if !isLogStreamingPaused {
-                            logLines.append(LogLine(text: line))
-                            if logLines.count > 1000 {
-                                logLines.removeFirst()
-                            }
-                        }
+                    for await line in LogStreamer.streamLogs(from: path) {
+                        appendLogLine(LogLine(text: line))
                     }
                 }
                 .onChange(of: selectedConfigPath) { newPath in
@@ -346,10 +393,8 @@ public struct DashboardView: View {
             }
         }
         .frame(minWidth: 700, minHeight: 480)
-        .onAppear {
-            Task {
-                await manager.refreshServices()
-            }
+        .task {
+            manager.startMonitoring()
         }
     }
 
@@ -380,10 +425,10 @@ public struct DashboardView: View {
                 }
 
                 HStack {
-                    Text("Stdout Log:")
+                    Text("\(logSource.title) Log:")
                         .fontWeight(.semibold)
                         .frame(width: 90, alignment: .leading)
-                    if let log = service.stdoutLogPath {
+                    if let log = logPath(for: service) {
                         Text(log)
                             .font(.system(.caption, design: .monospaced))
                             .foregroundColor(.secondary)
@@ -436,12 +481,31 @@ public struct DashboardView: View {
                     .background(Color(NSColor.controlBackgroundColor))
                     .cornerRadius(6)
 
-                    Button(action: { isLogStreamingPaused.toggle() }) {
+                    Picker("", selection: $logSource) {
+                        ForEach(LogSource.allCases) { source in
+                            Text(source.title).tag(source)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 140)
+                    .help("Choose which log file to stream")
+
+                    Button(action: {
+                        isLogStreamingPaused.toggle()
+                        if !isLogStreamingPaused { flushPausedBuffer() }
+                    }) {
                         Label(
-                            isLogStreamingPaused ? "Resume" : "Pause",
+                            isLogStreamingPaused
+                                ? (pausedBuffer.isEmpty
+                                    ? "Resume" : "Resume (\(pausedBuffer.count))")
+                                : "Pause",
                             systemImage: isLogStreamingPaused ? "play.fill" : "pause.fill")
                     }
                     .buttonStyle(.bordered)
+                    .help(
+                        isLogStreamingPaused
+                            ? "Resume — buffered lines will be appended" : "Pause the log view")
 
                     Button(action: { isWordWrap.toggle() }) {
                         Label("Wrap", systemImage: "text.alignleft")
@@ -450,7 +514,10 @@ public struct DashboardView: View {
                     .buttonStyle(.bordered)
                     .help("Toggle Word Wrap")
 
-                    Button(action: { logLines.removeAll() }) {
+                    Button(action: {
+                        logLines.removeAll()
+                        pausedBuffer.removeAll()
+                    }) {
                         Label("Clear", systemImage: "trash")
                     }
                     .buttonStyle(.bordered)
@@ -611,16 +678,16 @@ public struct DashboardView: View {
                     }
 
                     Button("Save") {
-                        saveConfigContent()
+                        Task { _ = await saveConfigContent() }
                     }
                     .buttonStyle(.bordered)
                     .disabled(!hasChanges || isConfigSaving)
 
                     Button("Save & Restart") {
-                        saveConfigContent()
                         Task {
-                            try? await Task.sleep(nanoseconds: 300_000_000)
-                            await manager.restart(service: service)
+                            if await saveConfigContent() {
+                                await manager.restart(service: service)
+                            }
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -647,8 +714,9 @@ public struct DashboardView: View {
         }
     }
 
-    private func saveConfigContent() {
-        guard !selectedConfigPath.isEmpty else { return }
+    @discardableResult
+    private func saveConfigContent() async -> Bool {
+        guard !selectedConfigPath.isEmpty else { return false }
         isConfigSaving = true
         configSaveError = nil
         configSaveSuccess = false
@@ -656,16 +724,18 @@ public struct DashboardView: View {
         let path = selectedConfigPath
         let textToSave = configText
 
-        Task {
-            do {
+        defer { isConfigSaving = false }
+
+        do {
+            try await Task.detached {
                 try BrewServiceManager.saveConfigFile(at: path, content: textToSave)
-                self.originalConfigText = textToSave
-                self.configSaveSuccess = true
-                self.isConfigSaving = false
-            } catch {
-                self.configSaveError = "Failed to save: \(error.localizedDescription)"
-                self.isConfigSaving = false
-            }
+            }.value
+            originalConfigText = textToSave
+            configSaveSuccess = true
+            return true
+        } catch {
+            configSaveError = "Failed to save: \(error.localizedDescription)"
+            return false
         }
     }
 

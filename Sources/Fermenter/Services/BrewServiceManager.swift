@@ -5,6 +5,7 @@ import Network
 public class BrewServiceManager: ObservableObject {
     @Published public var services: [BrewService] = []
     @Published public var isRefreshing: Bool = false
+    @Published public var isBusy: Bool = false
     @Published public var errorMessage: String? = nil
     @Published public var hasLoadedOnce: Bool = false
 
@@ -12,7 +13,10 @@ public class BrewServiceManager: ObservableObject {
         services.contains { $0.status == .error }
     }
 
-    private let brewPath: String
+    public var isWorking: Bool { isRefreshing || isBusy }
+
+    private var isRefreshInFlight = false
+    private var monitorTask: Task<Void, Never>?
 
     private static let defaultPorts: [String: UInt16] = [
         "redis": 6379,
@@ -28,18 +32,54 @@ public class BrewServiceManager: ObservableObject {
         "influxdb": 8086,
     ]
 
-    public init() {
-        self.brewPath = Self.findBrewPath()
-    }
+    nonisolated static let brewPath: String = findBrewPath()
 
-    private static func findBrewPath() -> String {
+    nonisolated static let brewPrefix: String = {
+        let binDir = (brewPath as NSString).deletingLastPathComponent
+        return (binDir as NSString).deletingLastPathComponent
+    }()
+
+    public init() {}
+
+    nonisolated private static func findBrewPath() -> String {
+        let fm = FileManager.default
+
+        if let prefix = ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"], !prefix.isEmpty {
+            let candidate = (prefix as NSString).appendingPathComponent("bin/brew")
+            if fm.isExecutableFile(atPath: candidate) { return candidate }
+        }
+
+        let candidates = [
+            "/opt/homebrew/bin/brew",  // Apple silicon
+            "/usr/local/bin/brew",  // Intel
+            "/home/linuxbrew/.linuxbrew/bin/brew",
+        ]
+        for candidate in candidates where fm.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+
         return "/opt/homebrew/bin/brew"
     }
 
+    public func startMonitoring(interval: TimeInterval = 10) {
+        guard monitorTask == nil else { return }
+        monitorTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshServices()
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            }
+        }
+    }
+
+    public func stopMonitoring() {
+        monitorTask?.cancel()
+        monitorTask = nil
+    }
+
     public func refreshServices() async {
-        guard !isRefreshing else { return }
+        guard !isRefreshInFlight else { return }
+        isRefreshInFlight = true
         isRefreshing = true
-        errorMessage = nil
 
         do {
             let jsonString = try await runBrew(arguments: ["services", "list", "--json"])
@@ -117,10 +157,10 @@ public class BrewServiceManager: ObservableObject {
                 }
 
                 if service.stdoutLogPath == nil {
-                    service.stdoutLogPath = "/opt/homebrew/var/log/\(service.name).log"
+                    service.stdoutLogPath = "\(Self.brewPrefix)/var/log/\(service.name).log"
                 }
                 if service.stderrLogPath == nil {
-                    service.stderrLogPath = "/opt/homebrew/var/log/\(service.name).err"
+                    service.stderrLogPath = "\(Self.brewPrefix)/var/log/\(service.name).err"
                 }
 
                 if let mainConfig = Self.resolveConfigPath(for: service, plist: parsedPlist) {
@@ -131,12 +171,14 @@ public class BrewServiceManager: ObservableObject {
             }
 
             self.services = decodedServices.sorted { $0.name < $1.name }
+            self.errorMessage = nil
         } catch {
             self.errorMessage = error.localizedDescription
         }
 
         hasLoadedOnce = true
         isRefreshing = false
+        isRefreshInFlight = false
     }
 
     public func start(service: BrewService) async {
@@ -154,7 +196,7 @@ public class BrewServiceManager: ObservableObject {
         let stopped = services.filter { $0.status == .stopped || $0.status == .none }
         guard !stopped.isEmpty else { return }
 
-        isRefreshing = true
+        isBusy = true
         errorMessage = nil
 
         for service in stopped {
@@ -163,22 +205,18 @@ public class BrewServiceManager: ObservableObject {
             }
         }
 
-        await withTaskGroup(of: Void.self) { group in
-            for service in stopped {
-                group.addTask {
-                    _ = try? await self.runBrew(arguments: ["services", "start", service.name])
-                }
-            }
-        }
+        let failures = await runBrewForEach(services: stopped, command: "start")
 
+        isBusy = false
         await refreshServices()
+        reportFailures(failures)
     }
 
     public func stopAll() async {
         let started = services.filter { $0.status == .started }
         guard !started.isEmpty else { return }
 
-        isRefreshing = true
+        isBusy = true
         errorMessage = nil
 
         for service in started {
@@ -187,19 +225,42 @@ public class BrewServiceManager: ObservableObject {
             }
         }
 
-        await withTaskGroup(of: Void.self) { group in
-            for service in started {
+        let failures = await runBrewForEach(services: started, command: "stop")
+
+        isBusy = false
+        await refreshServices()
+        reportFailures(failures)
+    }
+
+    private func runBrewForEach(services list: [BrewService], command: String) async -> [String] {
+        await withTaskGroup(of: String?.self) { group in
+            for service in list {
                 group.addTask {
-                    _ = try? await self.runBrew(arguments: ["services", "stop", service.name])
+                    do {
+                        _ = try await self.runBrew(
+                            arguments: ["services", command, service.name])
+                        return nil
+                    } catch {
+                        return "\(service.name): \(error.localizedDescription)"
+                    }
                 }
             }
-        }
 
-        await refreshServices()
+            var failures: [String] = []
+            for await failure in group {
+                if let failure { failures.append(failure) }
+            }
+            return failures.sorted()
+        }
+    }
+
+    private func reportFailures(_ failures: [String]) {
+        guard !failures.isEmpty else { return }
+        errorMessage = failures.joined(separator: "\n")
     }
 
     private func runServiceCommand(command: String, for service: BrewService) async {
-        isRefreshing = true
+        isBusy = true
         errorMessage = nil
 
         if let idx = services.firstIndex(where: { $0.id == service.id }) {
@@ -212,21 +273,25 @@ public class BrewServiceManager: ObservableObject {
 
         do {
             _ = try await runBrew(arguments: ["services", command, service.name])
+            isBusy = false
             await refreshServices()
         } catch {
-            self.errorMessage = error.localizedDescription
+            let message = error.localizedDescription
+            isBusy = false
             await refreshServices()
+            reportFailures(["\(service.name): \(message)"])
         }
     }
 
-    private func runBrew(arguments: [String]) async throws -> String {
+    nonisolated private func runBrew(arguments: [String]) async throws -> String {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: brewPath)
+        process.executableURL = URL(fileURLWithPath: Self.brewPath)
         process.arguments = arguments
 
         var env = ProcessInfo.processInfo.environment
+        let brewBin = (Self.brewPath as NSString).deletingLastPathComponent
         env["PATH"] =
-            "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin:\(env["PATH"] ?? "")"
+            "/usr/bin:/bin:/usr/sbin:/sbin:\(brewBin):\(env["PATH"] ?? "")"
         process.environment = env
 
         let stdoutPipe = Pipe()
@@ -234,19 +299,21 @@ public class BrewServiceManager: ObservableObject {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
+        let exit = ProcessExitWaiter()
+        process.terminationHandler = { proc in exit.complete(proc.terminationStatus) }
+
         try process.run()
 
         async let stdoutRead = Self.readData(from: stdoutPipe.fileHandleForReading)
         async let stderrRead = Self.readData(from: stderrPipe.fileHandleForReading)
 
         let (stdoutData, stderrData) = try await (stdoutRead, stderrRead)
+        let terminationStatus = await exit.value()
 
-        process.waitUntilExit()
-
-        if process.terminationStatus != 0 {
+        if terminationStatus != 0 {
             let errorString = String(data: stderrData, encoding: .utf8) ?? "Unknown error"
             throw NSError(
-                domain: "BrewError", code: Int(process.terminationStatus),
+                domain: "BrewError", code: Int(terminationStatus),
                 userInfo: [
                     NSLocalizedDescriptionKey: errorString.trimmingCharacters(
                         in: .whitespacesAndNewlines)
@@ -256,7 +323,7 @@ public class BrewServiceManager: ObservableObject {
         return String(data: stdoutData, encoding: .utf8) ?? ""
     }
 
-    private static func readData(from fileHandle: FileHandle) async throws -> Data {
+    nonisolated private static func readData(from fileHandle: FileHandle) async throws -> Data {
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
@@ -272,7 +339,7 @@ public class BrewServiceManager: ObservableObject {
         }
     }
 
-    private func fetchLaunchdPIDs() async -> [String: Int] {
+    nonisolated private func fetchLaunchdPIDs() async -> [String: Int] {
         var pids: [String: Int] = [:]
         do {
             let output = try await Self.runProcess(
@@ -294,7 +361,7 @@ public class BrewServiceManager: ObservableObject {
         return pids
     }
 
-    private static func fetchPortsForPID(pid: Int) async -> Set<UInt16> {
+    nonisolated private static func fetchPortsForPID(pid: Int) async -> Set<UInt16> {
         var ports = Set<UInt16>()
         do {
             let output = try await runProcess(
@@ -319,7 +386,9 @@ public class BrewServiceManager: ObservableObject {
         return ports
     }
 
-    private static func runProcess(executable: String, arguments: [String]) async throws -> String {
+    nonisolated private static func runProcess(executable: String, arguments: [String]) async throws
+        -> String
+    {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -329,48 +398,31 @@ public class BrewServiceManager: ObservableObject {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
+        let exit = ProcessExitWaiter()
+        process.terminationHandler = { proc in exit.complete(proc.terminationStatus) }
+
         try process.run()
 
         async let stdoutRead = readData(from: stdoutPipe.fileHandleForReading)
         async let stderrRead = readData(from: stderrPipe.fileHandleForReading)
 
         let (stdoutData, stderrData) = try await (stdoutRead, stderrRead)
+        let terminationStatus = await exit.value()
 
-        return try await withCheckedThrowingContinuation { continuation in
-            if !process.isRunning {
-                if process.terminationStatus == 0 {
-                    continuation.resume(returning: String(data: stdoutData, encoding: .utf8) ?? "")
-                } else {
-                    let errorString = String(data: stderrData, encoding: .utf8) ?? "Unknown error"
-                    continuation.resume(
-                        throwing: NSError(
-                            domain: "ProcessError", code: Int(process.terminationStatus),
-                            userInfo: [
-                                NSLocalizedDescriptionKey: errorString.trimmingCharacters(
-                                    in: .whitespacesAndNewlines)
-                            ]))
-                }
-                return
-            }
-
-            process.terminationHandler = { proc in
-                if proc.terminationStatus == 0 {
-                    continuation.resume(returning: String(data: stdoutData, encoding: .utf8) ?? "")
-                } else {
-                    let errorString = String(data: stderrData, encoding: .utf8) ?? "Unknown error"
-                    continuation.resume(
-                        throwing: NSError(
-                            domain: "ProcessError", code: Int(proc.terminationStatus),
-                            userInfo: [
-                                NSLocalizedDescriptionKey: errorString.trimmingCharacters(
-                                    in: .whitespacesAndNewlines)
-                            ]))
-                }
-            }
+        guard terminationStatus == 0 else {
+            let errorString = String(data: stderrData, encoding: .utf8) ?? "Unknown error"
+            throw NSError(
+                domain: "ProcessError", code: Int(terminationStatus),
+                userInfo: [
+                    NSLocalizedDescriptionKey: errorString.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                ])
         }
+
+        return String(data: stdoutData, encoding: .utf8) ?? ""
     }
 
-    private static func isPortOpen(port: UInt16) async -> Bool {
+    nonisolated private static func isPortOpen(port: UInt16) async -> Bool {
         let host = NWEndpoint.Host("127.0.0.1")
         guard let endpointPort = NWEndpoint.Port(rawValue: port) else { return false }
         let connection = NWConnection(host: host, port: endpointPort, using: .tcp)
@@ -402,29 +454,39 @@ public class BrewServiceManager: ObservableObject {
         }
     }
 
-    public static func readConfigFile(at path: String) throws -> String {
+    nonisolated public static func readConfigFile(at path: String) throws -> String {
         let expandedPath = (path as NSString).expandingTildeInPath
         return try String(contentsOfFile: expandedPath, encoding: .utf8)
     }
 
-    public static func saveConfigFile(at path: String, content: String) throws {
+    nonisolated public static func saveConfigFile(at path: String, content: String) throws {
         let expandedPath = (path as NSString).expandingTildeInPath
         let fileManager = FileManager.default
 
-        if fileManager.fileExists(atPath: expandedPath) {
-            let backupPath = expandedPath + ".bak"
+        let targetPath = URL(fileURLWithPath: expandedPath).resolvingSymlinksInPath().path
+
+        var originalAttributes: [FileAttributeKey: Any]?
+        if fileManager.fileExists(atPath: targetPath) {
+            originalAttributes = try? fileManager.attributesOfItem(atPath: targetPath)
+
+            let backupPath = targetPath + ".bak"
             if fileManager.fileExists(atPath: backupPath) {
                 try? fileManager.removeItem(atPath: backupPath)
             }
-            try fileManager.copyItem(atPath: expandedPath, toPath: backupPath)
+            try fileManager.copyItem(atPath: targetPath, toPath: backupPath)
         }
 
-        try content.write(toFile: expandedPath, atomically: true, encoding: .utf8)
+        try content.write(toFile: targetPath, atomically: true, encoding: .utf8)
+
+        if let permissions = originalAttributes?[.posixPermissions] {
+            try? fileManager.setAttributes(
+                [.posixPermissions: permissions], ofItemAtPath: targetPath)
+        }
     }
 
-    private static func resolveConfigPath(for service: BrewService, plist: [String: Any]?)
-        -> String?
-    {
+    nonisolated private static func resolveConfigPath(
+        for service: BrewService, plist: [String: Any]?
+    ) -> String? {
         let fm = FileManager.default
 
         if let plist = plist, let args = plist["ProgramArguments"] as? [String] {
@@ -448,15 +510,16 @@ public class BrewServiceManager: ObservableObject {
 
         let name = service.name
         let cleanName = name.components(separatedBy: "@").first ?? name
+        let etc = "\(brewPrefix)/etc"
         let defaultPaths = [
-            "/opt/homebrew/etc/\(name).conf",
-            "/opt/homebrew/etc/\(cleanName).conf",
-            "/opt/homebrew/etc/\(name)/\(name).conf",
-            "/opt/homebrew/etc/\(cleanName)/\(cleanName).conf",
-            "/opt/homebrew/etc/\(name)/nginx.conf",
-            "/opt/homebrew/etc/\(cleanName)/nginx.conf",
-            "/opt/homebrew/etc/my.cnf",
-            "/opt/homebrew/etc/mongod.conf",
+            "\(etc)/\(name).conf",
+            "\(etc)/\(cleanName).conf",
+            "\(etc)/\(name)/\(name).conf",
+            "\(etc)/\(cleanName)/\(cleanName).conf",
+            "\(etc)/\(name)/nginx.conf",
+            "\(etc)/\(cleanName)/nginx.conf",
+            "\(etc)/my.cnf",
+            "\(etc)/mongod.conf",
         ]
 
         for path in defaultPaths {
@@ -468,7 +531,7 @@ public class BrewServiceManager: ObservableObject {
         return nil
     }
 
-    private static func findIncludedConfigFiles(mainConfigPath: String) -> [String] {
+    nonisolated private static func findIncludedConfigFiles(mainConfigPath: String) -> [String] {
         var files = [mainConfigPath]
         let fm = FileManager.default
         guard let content = try? String(contentsOfFile: mainConfigPath, encoding: .utf8) else {
@@ -567,6 +630,38 @@ public class BrewServiceManager: ObservableObject {
         }
 
         return Array(Set(files)).sorted()
+    }
+}
+
+private final class ProcessExitWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var status: Int32?
+    private var continuation: CheckedContinuation<Int32, Never>?
+
+    func complete(_ terminationStatus: Int32) {
+        lock.lock()
+        guard status == nil else {
+            lock.unlock()
+            return
+        }
+        status = terminationStatus
+        let waiting = continuation
+        continuation = nil
+        lock.unlock()
+        waiting?.resume(returning: terminationStatus)
+    }
+
+    func value() async -> Int32 {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if let status {
+                lock.unlock()
+                continuation.resume(returning: status)
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
     }
 }
 

@@ -151,7 +151,7 @@ public struct MenuBarView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .tint(.green)
-                .disabled(manager.isRefreshing)
+                .disabled(manager.isWorking)
 
                 Button(action: {
                     Task { await manager.stopAll() }
@@ -161,7 +161,7 @@ public struct MenuBarView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .tint(.red)
-                .disabled(manager.isRefreshing)
+                .disabled(manager.isWorking)
 
                 Spacer()
             }
@@ -190,6 +190,9 @@ public struct MenuBarView: View {
             .background(Color(NSColor.windowBackgroundColor).opacity(0.2))
         }
         .frame(width: 320)
+        .task {
+            manager.startMonitoring()
+        }
     }
 }
 
