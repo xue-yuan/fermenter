@@ -1,72 +1,151 @@
+import AppKit
 import Foundation
-import Network
+import Observation
+
+enum SettingsKey {
+    static let refreshInterval = "refreshInterval"
+    static let notificationsEnabled = "notificationsEnabled"
+    static let showDashboardOnLaunch = "showDashboardOnLaunch"
+    static let hiddenServices = "hiddenServices"
+    static let notifyOnCrash = "notifyOnCrash"
+    static let notifyOnUnexpectedStop = "notifyOnUnexpectedStop"
+    static let notifyOnRestart = "notifyOnRestart"
+    static let showRunningCount = "showRunningCountInMenuBar"
+
+    static let defaultRefreshInterval: Double = 3
+}
+
+struct RestartTracker {
+    enum Decision: Equatable {
+        case notifyRestart
+        case notifyCrashLoop(restarts: Int)
+        case suppress
+    }
+
+    static let historyWindow: TimeInterval = 600
+    static let loopWindow: TimeInterval = 300
+    static let loopThreshold = 3
+
+    private var history: [String: [Date]] = [:]
+    private var lastLoopAlert: [String: Date] = [:]
+
+    mutating func recordRestart(of name: String, at now: Date = Date()) -> Decision {
+        var events = (history[name] ?? []).filter { now.timeIntervalSince($0) < Self.historyWindow }
+        events.append(now)
+        history[name] = events
+
+        let recent = events.filter { now.timeIntervalSince($0) < Self.loopWindow }.count
+        if recent >= Self.loopThreshold {
+            if let last = lastLoopAlert[name], now.timeIntervalSince(last) < Self.historyWindow {
+                return .suppress
+            }
+            lastLoopAlert[name] = now
+            return .notifyCrashLoop(restarts: recent)
+        }
+        return events.count == 1 ? .notifyRestart : .suppress
+    }
+}
+
+struct ActionFailure: Identifiable, Equatable {
+    let id = UUID()
+    let serviceName: String?
+    let message: String
+}
+
+enum UISurface: Hashable {
+    case menu
+    case dashboard
+}
 
 @MainActor
-public class BrewServiceManager: ObservableObject {
-    @Published public var services: [BrewService] = []
-    @Published public var isRefreshing: Bool = false
-    @Published public var isBusy: Bool = false
-    @Published public var errorMessage: String? = nil
-    @Published public var hasLoadedOnce: Bool = false
+@Observable
+public final class BrewServiceManager {
+    public private(set) var services: [BrewService] = []
+    public private(set) var metrics: [String: ServiceMetrics] = [:]
+    public private(set) var isRefreshing = false
+    public private(set) var hasLoadedOnce = false
+    public private(set) var pendingServices: Set<String> = []
+    public private(set) var isBulkOperationRunning = false
+    public private(set) var hiddenServiceNames: Set<String>
+    public var syncError: String?
+    var actionFailure: ActionFailure?
+
+    public let isBrewInstalled = BrewCLI.isInstalled
 
     public var hasErrorService: Bool {
-        services.contains { $0.status == .error }
+        services.contains { $0.status == .error && !hiddenServiceNames.contains($0.name) }
     }
 
-    public var isWorking: Bool { isRefreshing || isBusy }
+    public var isBusy: Bool { isBulkOperationRunning || !pendingServices.isEmpty }
 
-    private var isRefreshInFlight = false
-    private var monitorTask: Task<Void, Never>?
+    public var runningCount: Int { services.filter { $0.status == .started }.count }
 
-    private static let defaultPorts: [String: UInt16] = [
-        "redis": 6379,
-        "postgresql": 5432,
-        "mysql": 3306,
-        "mariadb": 3306,
-        "mongodb-community": 27017,
-        "nginx": 8080,
-        "httpd": 8080,
-        "rabbitmq": 5672,
-        "memcached": 11211,
-        "elasticsearch": 9200,
-        "influxdb": 8086,
-    ]
-
-    nonisolated static let brewPath: String = findBrewPath()
-
-    nonisolated static let brewPrefix: String = {
-        let binDir = (brewPath as NSString).deletingLastPathComponent
-        return (binDir as NSString).deletingLastPathComponent
-    }()
-
-    public init() {}
-
-    nonisolated private static func findBrewPath() -> String {
-        let fm = FileManager.default
-
-        if let prefix = ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"], !prefix.isEmpty {
-            let candidate = (prefix as NSString).appendingPathComponent("bin/brew")
-            if fm.isExecutableFile(atPath: candidate) { return candidate }
-        }
-
-        let candidates = [
-            "/opt/homebrew/bin/brew",  // Apple silicon
-            "/usr/local/bin/brew",  // Intel
-            "/home/linuxbrew/.linuxbrew/bin/brew",
-        ]
-        for candidate in candidates where fm.isExecutableFile(atPath: candidate) {
-            return candidate
-        }
-
-        return "/opt/homebrew/bin/brew"
+    public var menuBarServices: [BrewService] {
+        services.filter { !hiddenServiceNames.contains($0.name) }
     }
 
-    public func startMonitoring(interval: TimeInterval = 10) {
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var monitorTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshRequested = false
+    @ObservationIgnored private var lastFullRefresh = Date.distantPast
+    @ObservationIgnored private var launchdSnapshot: [String: LaunchdJob] = [:]
+    @ObservationIgnored private var cpuBaselines: [String: CPUBaseline] = [:]
+    @ObservationIgnored private var lastUserAction: [String: Date] = [:]
+    @ObservationIgnored private var visibleSurfaces: Set<UISurface> = []
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var restartTracker = RestartTracker()
+    @ObservationIgnored private var deduplicatedMemory: [String: DeduplicatedMemory] = [:]
+    @ObservationIgnored private var deduplicationInFlight: Set<String> = []
+    @ObservationIgnored private var deduplicationFailedAt: [String: Date] = [:]
+    @ObservationIgnored var notifier: ServiceNotifier?
+
+    private struct DeduplicatedMemory {
+        let rootPID: Int32
+        let bytes: UInt64
+        let measuredAt: Date
+    }
+
+    private struct CPUBaseline {
+        let pid: Int32
+        let cpuNanoseconds: UInt64
+        let instant: ContinuousClock.Instant
+    }
+
+    private var isUIVisible: Bool { !visibleSurfaces.isEmpty }
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        defaults.register(defaults: [
+            SettingsKey.refreshInterval: SettingsKey.defaultRefreshInterval,
+            SettingsKey.notificationsEnabled: true,
+            SettingsKey.notifyOnCrash: true,
+            SettingsKey.notifyOnUnexpectedStop: true,
+            SettingsKey.notifyOnRestart: true,
+            SettingsKey.showDashboardOnLaunch: true,
+            SettingsKey.showRunningCount: true,
+        ])
+        hiddenServiceNames = Set(defaults.stringArray(forKey: SettingsKey.hiddenServices) ?? [])
+    }
+
+    // MARK: - Monitoring
+
+    public func startMonitoring() {
         guard monitorTask == nil else { return }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in await self?.refreshServices() }
+        }
+
         monitorTask = Task { [weak self] in
+            await self?.refreshServices()
             while !Task.isCancelled {
-                await self?.refreshServices()
-                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                let interval = self?.pollInterval ?? SettingsKey.defaultRefreshInterval
+                try? await Task.sleep(for: .seconds(interval))
+                guard let self, !Task.isCancelled else { return }
+                await self.pollTick()
             }
         }
     }
@@ -74,617 +153,417 @@ public class BrewServiceManager: ObservableObject {
     public func stopMonitoring() {
         monitorTask?.cancel()
         monitorTask = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        wakeObserver = nil
     }
 
+    func setSurface(_ surface: UISurface, visible: Bool) {
+        let wasVisible = isUIVisible
+        if visible {
+            visibleSurfaces.insert(surface)
+        } else {
+            visibleSurfaces.remove(surface)
+        }
+        guard visible, !wasVisible, hasLoadedOnce else { return }
+        Task {
+            if Date().timeIntervalSince(lastFullRefresh) > 15 {
+                await refreshServices()
+            } else {
+                await updateLiveDetails(jobs: await currentJobs(for: services))
+            }
+        }
+    }
+
+    private var pollInterval: Double {
+        let configured = max(1, defaults.double(forKey: SettingsKey.refreshInterval))
+        return isUIVisible ? configured : max(configured * 3, 15)
+    }
+
+    private var fullRefreshInterval: TimeInterval { isUIVisible ? 60 : 180 }
+
+    private func pollTick() async {
+        guard isBrewInstalled else { return }
+        if Date().timeIntervalSince(lastFullRefresh) >= fullRefreshInterval {
+            await refreshServices()
+            return
+        }
+        guard let jobs = await currentJobs(for: services) else { return }
+        if homebrewJobs(in: jobs, services: services) != launchdSnapshot {
+            await refreshServices()
+        } else if isUIVisible {
+            await updateLiveDetails(jobs: jobs)
+        }
+    }
+
+    // MARK: - Refresh
     public func refreshServices() async {
-        guard !isRefreshInFlight else { return }
-        isRefreshInFlight = true
+        refreshRequested = true
+        if let refreshTask {
+            await refreshTask.value
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            while self.refreshRequested {
+                self.refreshRequested = false
+                await self.performRefresh()
+            }
+            self.refreshTask = nil
+        }
+        refreshTask = task
+        await task.value
+    }
+
+    private func performRefresh() async {
+        defer {
+            hasLoadedOnce = true
+            lastFullRefresh = Date()
+        }
+        guard isBrewInstalled else {
+            syncError = "Homebrew was not found at \(BrewCLI.brewPath)."
+            return
+        }
+
         isRefreshing = true
+        defer { isRefreshing = false }
 
         do {
-            let jsonString = try await runBrew(arguments: ["services", "list", "--json"])
-            guard let jsonData = jsonString.data(using: .utf8) else {
-                throw NSError(
-                    domain: "Fermenter", code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "Failed to decode brew services output."])
-            }
+            var fetched = try await BrewCLI.fetchServices()
+            let jobs = await currentJobs(for: fetched) ?? [:]
 
-            var decodedServices = try JSONDecoder().decode([BrewService].self, from: jsonData)
-
-            let pids = await fetchLaunchdPIDs()
-
-            await withTaskGroup(of: (Int, UInt16?, Bool).self) { group in
-                for i in 0..<decodedServices.count {
-                    let service = decodedServices[i]
-                    let label = "homebrew.mxcl.\(service.name)"
-                    let pid = pids[label]
-
-                    let baseName = service.name.components(separatedBy: "@").first ?? service.name
-                    let defaultPort = Self.defaultPorts[baseName]
-
-                    let idx = i
-                    group.addTask {
-                        var resolvedPort: UInt16? = defaultPort
-                        var active = false
-
-                        if let pid = pid {
-                            let openPorts = await Self.fetchPortsForPID(pid: pid)
-                            if let firstPort = openPorts.first {
-                                resolvedPort = firstPort
-                                active = true
-                            } else {
-                                if let portToCheck = defaultPort {
-                                    active = await Self.isPortOpen(port: portToCheck)
-                                }
-                            }
-                        } else {
-                            active = false
-                        }
-
-                        return (idx, resolvedPort, active)
-                    }
-                }
-
-                for await (idx, resolvedPort, active) in group {
-                    decodedServices[idx].port = resolvedPort
-                    decodedServices[idx].isPortActive = active
+            for index in fetched.indices {
+                if fetched[index].isRoot, let job = jobs[fetched[index].launchdLabel] {
+                    Self.applySystemJob(job, to: &fetched[index])
+                } else if fetched[index].pid == nil {
+                    fetched[index].pid = jobs[fetched[index].launchdLabel]?.pid
                 }
             }
 
-            for i in 0..<decodedServices.count {
-                var service = decodedServices[i]
-                var parsedPlist: [String: Any]? = nil
+            let samples = await Self.sample(fetched)
+            fetched = await Self.resolveNetwork(for: fetched, samples: samples)
+            fetched.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
 
-                if let plistPath = service.file, !plistPath.isEmpty {
-                    let expandedPath = (plistPath as NSString).expandingTildeInPath
-                    let url = URL(fileURLWithPath: expandedPath)
-
-                    if FileManager.default.fileExists(atPath: url.path) {
-                        if let data = try? Data(contentsOf: url),
-                            let plist = try? PropertyListSerialization.propertyList(
-                                from: data, options: [], format: nil) as? [String: Any]
-                        {
-                            parsedPlist = plist
-
-                            if let stdout = plist["StandardOutPath"] as? String {
-                                service.stdoutLogPath = (stdout as NSString).expandingTildeInPath
-                            }
-                            if let stderr = plist["StandardErrorPath"] as? String {
-                                service.stderrLogPath = (stderr as NSString).expandingTildeInPath
-                            }
-                        }
-                    }
-                }
-
-                if service.stdoutLogPath == nil {
-                    service.stdoutLogPath = "\(Self.brewPrefix)/var/log/\(service.name).log"
-                }
-                if service.stderrLogPath == nil {
-                    service.stderrLogPath = "\(Self.brewPrefix)/var/log/\(service.name).err"
-                }
-
-                if let mainConfig = Self.resolveConfigPath(for: service, plist: parsedPlist) {
-                    service.configFiles = Self.findIncludedConfigFiles(mainConfigPath: mainConfig)
-                }
-
-                decodedServices[i] = service
-            }
-
-            self.services = decodedServices.sorted { $0.name < $1.name }
-            self.errorMessage = nil
+            notifyTransitions(from: services, to: fetched)
+            if fetched != services { services = fetched }
+            updateMetrics(from: samples)
+            launchdSnapshot = homebrewJobs(in: jobs, services: fetched)
+            if syncError != nil { syncError = nil }
         } catch {
-            self.errorMessage = error.localizedDescription
-        }
-
-        hasLoadedOnce = true
-        isRefreshing = false
-        isRefreshInFlight = false
-    }
-
-    public func start(service: BrewService) async {
-        await runServiceCommand(command: "start", for: service)
-    }
-
-    public func stop(service: BrewService) async {
-        await runServiceCommand(command: "stop", for: service)
-    }
-
-    public func restart(service: BrewService) async {
-        await runServiceCommand(command: "restart", for: service)
-    }
-    public func startAll() async {
-        let stopped = services.filter { $0.status == .stopped || $0.status == .none }
-        guard !stopped.isEmpty else { return }
-
-        isBusy = true
-        errorMessage = nil
-
-        for service in stopped {
-            if let idx = services.firstIndex(where: { $0.id == service.id }) {
-                services[idx].status = .started
-            }
-        }
-
-        let failures = await runBrewForEach(services: stopped, command: "start")
-
-        isBusy = false
-        await refreshServices()
-        reportFailures(failures)
-    }
-
-    public func stopAll() async {
-        let started = services.filter { $0.status == .started }
-        guard !started.isEmpty else { return }
-
-        isBusy = true
-        errorMessage = nil
-
-        for service in started {
-            if let idx = services.firstIndex(where: { $0.id == service.id }) {
-                services[idx].status = .stopped
-            }
-        }
-
-        let failures = await runBrewForEach(services: started, command: "stop")
-
-        isBusy = false
-        await refreshServices()
-        reportFailures(failures)
-    }
-
-    private func runBrewForEach(services list: [BrewService], command: String) async -> [String] {
-        await withTaskGroup(of: String?.self) { group in
-            for service in list {
-                group.addTask {
-                    do {
-                        _ = try await self.runBrew(
-                            arguments: ["services", command, service.name])
-                        return nil
-                    } catch {
-                        return "\(service.name): \(error.localizedDescription)"
-                    }
-                }
-            }
-
-            var failures: [String] = []
-            for await failure in group {
-                if let failure { failures.append(failure) }
-            }
-            return failures.sorted()
+            syncError = error.localizedDescription
         }
     }
 
-    private func reportFailures(_ failures: [String]) {
-        guard !failures.isEmpty else { return }
-        errorMessage = failures.joined(separator: "\n")
-    }
-
-    private func runServiceCommand(command: String, for service: BrewService) async {
-        isBusy = true
-        errorMessage = nil
-
-        if let idx = services.firstIndex(where: { $0.id == service.id }) {
-            if command == "start" {
-                services[idx].status = .started
-            } else if command == "stop" {
-                services[idx].status = .stopped
-            }
-        }
-
-        do {
-            _ = try await runBrew(arguments: ["services", command, service.name])
-            isBusy = false
-            await refreshServices()
-        } catch {
-            let message = error.localizedDescription
-            isBusy = false
-            await refreshServices()
-            reportFailures(["\(service.name): \(message)"])
-        }
-    }
-
-    nonisolated private func runBrew(arguments: [String]) async throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: Self.brewPath)
-        process.arguments = arguments
-
-        var env = ProcessInfo.processInfo.environment
-        let brewBin = (Self.brewPath as NSString).deletingLastPathComponent
-        env["PATH"] =
-            "/usr/bin:/bin:/usr/sbin:/sbin:\(brewBin):\(env["PATH"] ?? "")"
-        process.environment = env
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        let exit = ProcessExitWaiter()
-        process.terminationHandler = { proc in exit.complete(proc.terminationStatus) }
-
-        try process.run()
-
-        async let stdoutRead = Self.readData(from: stdoutPipe.fileHandleForReading)
-        async let stderrRead = Self.readData(from: stderrPipe.fileHandleForReading)
-
-        let (stdoutData, stderrData) = try await (stdoutRead, stderrRead)
-        let terminationStatus = await exit.value()
-
-        if terminationStatus != 0 {
-            let errorString = String(data: stderrData, encoding: .utf8) ?? "Unknown error"
-            throw NSError(
-                domain: "BrewError", code: Int(terminationStatus),
-                userInfo: [
-                    NSLocalizedDescriptionKey: errorString.trimmingCharacters(
-                        in: .whitespacesAndNewlines)
-                ])
-        }
-
-        return String(data: stdoutData, encoding: .utf8) ?? ""
-    }
-
-    nonisolated private static func readData(from fileHandle: FileHandle) async throws -> Data {
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    if let data = try fileHandle.readToEnd() {
-                        continuation.resume(returning: data)
-                    } else {
-                        continuation.resume(returning: Data())
-                    }
-                } catch {
-                    continuation.resume(throwing: error)
+    private func updateLiveDetails(jobs: [String: LaunchdJob]?) async {
+        var current = services
+        if let jobs {
+            for index in current.indices {
+                guard let job = jobs[current[index].launchdLabel] else { continue }
+                if current[index].isRoot {
+                    Self.applySystemJob(job, to: &current[index])
+                } else {
+                    current[index].pid = job.pid
                 }
             }
         }
+        let samples = await Self.sample(current)
+        current = await Self.resolveNetwork(for: current, samples: samples)
+        guard current.map(\.name) == services.map(\.name) else { return }
+        if current != services { services = current }
+        updateMetrics(from: samples)
     }
 
-    nonisolated private func fetchLaunchdPIDs() async -> [String: Int] {
-        var pids: [String: Int] = [:]
-        do {
-            let output = try await Self.runProcess(
-                executable: "/bin/launchctl", arguments: ["list"])
-            let lines = output.components(separatedBy: .newlines)
-            for line in lines {
-                let parts = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                if parts.count >= 3 {
-                    let pidString = parts[0]
-                    let label = parts[2]
-                    if let pid = Int(pidString) {
-                        pids[label] = pid
-                    }
+    private func currentJobs(for services: [BrewService]) async -> [String: LaunchdJob]? {
+        guard var jobs = try? await Launchctl.listJobs() else { return nil }
+        for service in services where service.isRoot {
+            if let job = await SystemTools.systemDaemonJob(label: service.launchdLabel) {
+                jobs[service.launchdLabel] = job
+            }
+        }
+        return jobs
+    }
+
+    private static func applySystemJob(_ job: LaunchdJob, to service: inout BrewService) {
+        if let pid = job.pid {
+            service.pid = pid
+            service.status = .started
+        } else if let exit = job.lastExitStatus, exit != 0 {
+            service.pid = nil
+            service.status = .error
+            service.exitCode = Int(exit)
+        }
+    }
+
+    private func homebrewJobs(in jobs: [String: LaunchdJob], services: [BrewService]) -> [String: LaunchdJob] {
+        let known = Set(services.map(\.launchdLabel))
+        return jobs.filter { known.contains($0.key) || Launchctl.isHomebrewLabel($0.key) }
+    }
+
+    private struct SampleTarget: Sendable {
+        let name: String
+        let pid: Int32
+    }
+
+    private static func sample(_ services: [BrewService]) async -> [String: ProcessSample] {
+        let targets = services.compactMap { service -> SampleTarget? in
+            guard let pid = service.pid, pid > 0 else { return nil }
+            return SampleTarget(name: service.name, pid: pid)
+        }
+        guard !targets.isEmpty else { return [:] }
+        var result = await Task.detached(priority: .utility) {
+            var result: [String: ProcessSample] = [:]
+            for target in targets {
+                result[target.name] = ProcessInspector.sample(rootPID: target.pid)
+            }
+            return result
+        }.value
+
+        let foreign = targets.filter { result[$0.name] == nil }
+        if !foreign.isEmpty {
+            let samples = await ProcessInspector.sampleForeign(rootPIDs: foreign.map(\.pid))
+            for target in foreign {
+                result[target.name] = samples[target.pid]
+            }
+        }
+        return result
+    }
+
+    private static func resolveNetwork(
+        for services: [BrewService], samples: [String: ProcessSample]
+    ) async -> [BrewService] {
+        var resolved = services
+        var probes: [(index: Int, port: UInt16)] = []
+
+        for index in resolved.indices {
+            let service = resolved[index]
+            let defaultPort = ServiceCatalog.defaultPort(for: service)
+            if let sample = samples[service.name] {
+                let ports = sample.listeningPorts
+                resolved[index].ports = ports
+                resolved[index].port =
+                    defaultPort.flatMap { ports.contains($0) ? $0 : nil } ?? ports.first ?? defaultPort
+                resolved[index].isPortActive = resolved[index].port == nil ? nil : !ports.isEmpty
+            } else {
+                resolved[index].ports = []
+                resolved[index].port = defaultPort
+                resolved[index].isPortActive = defaultPort == nil ? nil : false
+                if let defaultPort, service.status == .started {
+                    probes.append((index, defaultPort))
                 }
             }
-        } catch {
-            // TODO: report the error to UI
         }
-        return pids
+
+        guard !probes.isEmpty else { return resolved }
+        let results = await withTaskGroup(of: (Int, Bool).self) { group in
+            for probe in probes {
+                group.addTask { (probe.index, await PortProbe.isOpen(port: probe.port)) }
+            }
+            var collected: [(Int, Bool)] = []
+            for await result in group { collected.append(result) }
+            return collected
+        }
+        for (index, open) in results {
+            resolved[index].isPortActive = open
+            if open, let port = resolved[index].port { resolved[index].ports = [port] }
+        }
+        return resolved
     }
 
-    nonisolated private static func fetchPortsForPID(pid: Int) async -> Set<UInt16> {
-        var ports = Set<UInt16>()
-        do {
-            let output = try await runProcess(
-                executable: "/usr/sbin/lsof",
-                arguments: ["-a", "-n", "-P", "-p", String(pid), "-iTCP", "-sTCP:LISTEN"])
-            let lines = output.components(separatedBy: .newlines)
-            for line in lines {
-                let parts = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                if parts.count >= 9 {
-                    let nameField = parts[8]
-                    if let lastColonIndex = nameField.lastIndex(of: ":") {
-                        let portSubstring = nameField[nameField.index(after: lastColonIndex)...]
-                        if let port = UInt16(portSubstring) {
-                            ports.insert(port)
-                        }
-                    }
+    private func updateMetrics(from samples: [String: ProcessSample]) {
+        let now = ContinuousClock.now
+        var updated: [String: ServiceMetrics] = [:]
+        for service in services {
+            guard let sample = samples[service.name], let pid = service.pid else { continue }
+            var cpu: Double?
+            if let baseline = cpuBaselines[service.name], baseline.pid == pid {
+                let elapsed = now - baseline.instant
+                let seconds =
+                    Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+                if seconds > 0.25, sample.cpuTimeNanoseconds >= baseline.cpuNanoseconds {
+                    cpu = Double(sample.cpuTimeNanoseconds - baseline.cpuNanoseconds) / 1e9 / seconds * 100
                 }
             }
-        } catch {
-            // TODO: report the error to UI
+            cpuBaselines[service.name] = CPUBaseline(
+                pid: pid, cpuNanoseconds: sample.cpuTimeNanoseconds, instant: now)
+
+            var memory = sample.memoryBytes
+            var accuracy = sample.memoryAccuracy
+            if accuracy == .upperBound {
+                if let cached = deduplicatedMemory[service.name], cached.rootPID == pid {
+                    memory = cached.bytes
+                    accuracy = .deduplicated
+                    if Date().timeIntervalSince(cached.measuredAt) > 30 {
+                        scheduleDeduplication(for: service.name, rootPID: pid, pids: sample.pids)
+                    }
+                } else {
+                    scheduleDeduplication(for: service.name, rootPID: pid, pids: sample.pids)
+                }
+            }
+
+            updated[service.name] = ServiceMetrics(
+                cpuPercent: cpu ?? metrics[service.name]?.cpuPercent,
+                memoryBytes: memory,
+                memoryAccuracy: accuracy,
+                processCount: sample.processCount,
+                startDate: sample.startDate)
         }
-        return ports
+        cpuBaselines = cpuBaselines.filter { updated[$0.key] != nil }
+        deduplicatedMemory = deduplicatedMemory.filter { updated[$0.key] != nil }
+        if updated != metrics { metrics = updated }
     }
 
-    nonisolated private static func runProcess(executable: String, arguments: [String]) async throws
-        -> String
-    {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        let exit = ProcessExitWaiter()
-        process.terminationHandler = { proc in exit.complete(proc.terminationStatus) }
-
-        try process.run()
-
-        async let stdoutRead = readData(from: stdoutPipe.fileHandleForReading)
-        async let stderrRead = readData(from: stderrPipe.fileHandleForReading)
-
-        let (stdoutData, stderrData) = try await (stdoutRead, stderrRead)
-        let terminationStatus = await exit.value()
-
-        guard terminationStatus == 0 else {
-            let errorString = String(data: stderrData, encoding: .utf8) ?? "Unknown error"
-            throw NSError(
-                domain: "ProcessError", code: Int(terminationStatus),
-                userInfo: [
-                    NSLocalizedDescriptionKey: errorString.trimmingCharacters(
-                        in: .whitespacesAndNewlines)
-                ])
+    private func scheduleDeduplication(for name: String, rootPID: Int32, pids: [Int32]) {
+        guard isUIVisible, SystemTools.isFootprintAvailable, !deduplicationInFlight.contains(name) else {
+            return
         }
+        if let failed = deduplicationFailedAt[name], Date().timeIntervalSince(failed) < 300 { return }
+        deduplicationInFlight.insert(name)
 
-        return String(data: stdoutData, encoding: .utf8) ?? ""
+        Task {
+            let bytes = await SystemTools.deduplicatedFootprint(pids: pids)
+            deduplicationInFlight.remove(name)
+            guard let bytes else {
+                deduplicationFailedAt[name] = Date()
+                return
+            }
+            deduplicatedMemory[name] = DeduplicatedMemory(rootPID: rootPID, bytes: bytes, measuredAt: Date())
+            guard var current = metrics[name], services.first(where: { $0.name == name })?.pid == rootPID
+            else { return }
+            current.memoryBytes = bytes
+            current.memoryAccuracy = .deduplicated
+            metrics[name] = current
+        }
     }
 
-    nonisolated private static func isPortOpen(port: UInt16) async -> Bool {
-        let host = NWEndpoint.Host("127.0.0.1")
-        guard let endpointPort = NWEndpoint.Port(rawValue: port) else { return false }
-        let connection = NWConnection(host: host, port: endpointPort, using: .tcp)
+    // MARK: - Notifications
 
-        return await withCheckedContinuation { continuation in
-            let state = ConnectionState(continuation: continuation, connection: connection)
+    private func notifyTransitions(from old: [BrewService], to new: [BrewService]) {
+        guard hasLoadedOnce, let notifier, defaults.bool(forKey: SettingsKey.notificationsEnabled)
+        else { return }
+        let previous = Dictionary(old.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        let now = Date()
 
-            connection.stateUpdateHandler = { newState in
-                switch newState {
-                case .ready:
-                    state.resume(with: true)
-                case .failed, .waiting:
-                    state.resume(with: false)
-                default:
+        for service in new where !hiddenServiceNames.contains(service.name) {
+            guard let before = previous[service.name] else { continue }
+            if let acted = lastUserAction[service.name], now.timeIntervalSince(acted) < 30 { continue }
+
+            if service.status == .error, before.status != .error {
+                guard defaults.bool(forKey: SettingsKey.notifyOnCrash) else { continue }
+                let detail = service.exitCode.map { "It exited with status \($0)." } ?? "It exited unexpectedly."
+                notifier.post(
+                    title: "\(service.name) crashed", body: "\(detail) Click to view its logs.",
+                    serviceName: service.name)
+            } else if before.status == .started, service.status.isStopped {
+                guard defaults.bool(forKey: SettingsKey.notifyOnUnexpectedStop) else { continue }
+                notifier.post(
+                    title: "\(service.name) stopped",
+                    body: "The service stopped without Fermenter asking it to.",
+                    serviceName: service.name)
+            } else if before.status == .started, service.status == .started,
+                let oldPID = before.pid, let newPID = service.pid, oldPID != newPID
+            {
+                let decision = restartTracker.recordRestart(of: service.name, at: now)
+                guard defaults.bool(forKey: SettingsKey.notifyOnRestart) else { continue }
+                switch decision {
+                case .notifyRestart:
+                    notifier.post(
+                        title: "\(service.name) was restarted by launchd",
+                        body: "The process exited and launchd started it again (PID \(newPID)).",
+                        serviceName: service.name)
+                case .notifyCrashLoop(let restarts):
+                    notifier.post(
+                        title: "\(service.name) keeps crashing",
+                        body: "launchd has restarted it \(restarts) times in the last 5 minutes. Check its logs.",
+                        serviceName: service.name)
+                case .suppress:
                     break
                 }
             }
-
-            let timer = DispatchSource.makeTimerSource(
-                queue: DispatchQueue.global(qos: .userInitiated))
-            timer.schedule(deadline: .now() + 0.3)  // XXX: 300ms timeout timer
-            timer.setEventHandler { [weak state] in
-                state?.resume(with: false)
-            }
-            state.timer = timer
-            timer.resume()
-
-            connection.start(queue: DispatchQueue(label: "port-check-queue"))
         }
     }
 
-    nonisolated public static func readConfigFile(at path: String) throws -> String {
-        let expandedPath = (path as NSString).expandingTildeInPath
-        return try String(contentsOfFile: expandedPath, encoding: .utf8)
+    // MARK: - Actions
+
+    public func start(service: BrewService) async {
+        await perform(service.status == .error ? .restart : .start, on: service)
     }
 
-    nonisolated public static func saveConfigFile(at path: String, content: String) throws {
-        let expandedPath = (path as NSString).expandingTildeInPath
-        let fileManager = FileManager.default
+    public func stop(service: BrewService) async {
+        await perform(.stop, on: service)
+    }
 
-        let targetPath = URL(fileURLWithPath: expandedPath).resolvingSymlinksInPath().path
+    public func restart(service: BrewService) async {
+        await perform(.restart, on: service)
+    }
 
-        var originalAttributes: [FileAttributeKey: Any]?
-        if fileManager.fileExists(atPath: targetPath) {
-            originalAttributes = try? fileManager.attributesOfItem(atPath: targetPath)
+    public func perform(_ action: ServiceAction, on service: BrewService) async {
+        guard !pendingServices.contains(service.name) else { return }
+        if actionFailure?.serviceName == service.name { actionFailure = nil }
 
-            let backupPath = targetPath + ".bak"
-            if fileManager.fileExists(atPath: backupPath) {
-                try? fileManager.removeItem(atPath: backupPath)
-            }
-            try fileManager.copyItem(atPath: targetPath, toPath: backupPath)
-        }
-
-        try content.write(toFile: targetPath, atomically: true, encoding: .utf8)
-
-        if let permissions = originalAttributes?[.posixPermissions] {
-            try? fileManager.setAttributes(
-                [.posixPermissions: permissions], ofItemAtPath: targetPath)
+        let failure = await execute(action, on: service)
+        await refreshServices()
+        if let failure {
+            actionFailure = ActionFailure(serviceName: service.name, message: failure)
         }
     }
 
-    nonisolated private static func resolveConfigPath(
-        for service: BrewService, plist: [String: Any]?
-    ) -> String? {
-        let fm = FileManager.default
-
-        if let plist = plist, let args = plist["ProgramArguments"] as? [String] {
-            for arg in args {
-                if arg.hasPrefix("/")
-                    && (arg.hasSuffix(".conf") || arg.hasSuffix(".cfg") || arg.hasSuffix(".yml")
-                        || arg.hasSuffix(".yaml") || arg.hasSuffix(".toml"))
-                {
-                    return arg
-                }
-            }
-
-            if let dIndex = args.firstIndex(of: "-D"), dIndex + 1 < args.count {
-                let dataDir = (args[dIndex + 1] as NSString).expandingTildeInPath
-                let pgConfig = (dataDir as NSString).appendingPathComponent("postgresql.conf")
-                if fm.fileExists(atPath: pgConfig) {
-                    return pgConfig
-                }
-            }
-        }
-
-        let name = service.name
-        let cleanName = name.components(separatedBy: "@").first ?? name
-        let etc = "\(brewPrefix)/etc"
-        let defaultPaths = [
-            "\(etc)/\(name).conf",
-            "\(etc)/\(cleanName).conf",
-            "\(etc)/\(name)/\(name).conf",
-            "\(etc)/\(cleanName)/\(cleanName).conf",
-            "\(etc)/\(name)/nginx.conf",
-            "\(etc)/\(cleanName)/nginx.conf",
-            "\(etc)/my.cnf",
-            "\(etc)/mongod.conf",
-        ]
-
-        for path in defaultPaths {
-            if fm.fileExists(atPath: path) {
-                return path
-            }
-        }
-
-        return nil
+    public func startAll() async {
+        await performBulk(.start, targets: services.filter { $0.status.isStopped })
     }
 
-    nonisolated private static func findIncludedConfigFiles(mainConfigPath: String) -> [String] {
-        var files = [mainConfigPath]
-        let fm = FileManager.default
-        guard let content = try? String(contentsOfFile: mainConfigPath, encoding: .utf8) else {
-            return files
-        }
+    public func stopAll() async {
+        await performBulk(.stop, targets: services.filter { $0.status == .started || $0.status == .error })
+    }
 
-        let parentDir = (mainConfigPath as NSString).deletingLastPathComponent
+    private func performBulk(_ action: ServiceAction, targets: [BrewService]) async {
+        let targets = targets.filter { !$0.isRoot && !hiddenServiceNames.contains($0.name) }
+        guard !isBulkOperationRunning, !targets.isEmpty else { return }
+        isBulkOperationRunning = true
+        actionFailure = nil
 
-        if let regex = try? NSRegularExpression(pattern: #"include\s+([^;]+);"#, options: []) {
-            let nsRange = NSRange(content.startIndex..<content.endIndex, in: content)
-            let matches = regex.matches(in: content, options: [], range: nsRange)
-            for match in matches {
-                if let range = Range(match.range(at: 1), in: content) {
-                    let includePath = String(content[range]).trimmingCharacters(
-                        in: .whitespacesAndNewlines)
-
-                    let absoluteIncludePath: String
-                    if includePath.hasPrefix("/") {
-                        absoluteIncludePath = includePath
-                    } else {
-                        absoluteIncludePath = (parentDir as NSString).appendingPathComponent(
-                            includePath)
-                    }
-
-                    if absoluteIncludePath.contains("*") {
-                        let baseDir = (absoluteIncludePath as NSString).deletingLastPathComponent
-                        let globPattern = (absoluteIncludePath as NSString).lastPathComponent
-
-                        var isDirectory: ObjCBool = false
-                        if fm.fileExists(atPath: baseDir, isDirectory: &isDirectory),
-                            isDirectory.boolValue
-                        {
-                            if let dirContents = try? fm.contentsOfDirectory(atPath: baseDir) {
-                                for file in dirContents {
-                                    guard !file.hasPrefix(".") else { continue }
-                                    let ext = (globPattern as NSString).pathExtension
-                                    if globPattern == "*" || file.hasSuffix(".\(ext)")
-                                        || globPattern.contains("*")
-                                    {
-                                        let fullPath = (baseDir as NSString).appendingPathComponent(
-                                            file)
-                                        var isDir: ObjCBool = false
-                                        if fm.fileExists(atPath: fullPath, isDirectory: &isDir),
-                                            !isDir.boolValue
-                                        {
-                                            files.append(fullPath)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        if fm.fileExists(atPath: absoluteIncludePath) {
-                            files.append(absoluteIncludePath)
-                        }
-                    }
-                }
+        var failures: [String] = []
+        for service in targets {
+            if let failure = await execute(action, on: service) {
+                failures.append("\(service.name): \(failure)")
             }
         }
 
-        if let regex = try? NSRegularExpression(
-            pattern: #"conf-dir\s*=\s*([^,\n]+)(?:,([^,\n]+))?"#, options: [])
-        {
-            let nsRange = NSRange(content.startIndex..<content.endIndex, in: content)
-            let matches = regex.matches(in: content, options: [], range: nsRange)
-            for match in matches {
-                if let dirRange = Range(match.range(at: 1), in: content) {
-                    let dirPath = String(content[dirRange]).trimmingCharacters(
-                        in: .whitespacesAndNewlines)
-                    let absoluteDirPath =
-                        dirPath.hasPrefix("/")
-                        ? dirPath : (parentDir as NSString).appendingPathComponent(dirPath)
-
-                    var isDirectory: ObjCBool = false
-                    if fm.fileExists(atPath: absoluteDirPath, isDirectory: &isDirectory),
-                        isDirectory.boolValue
-                    {
-                        if let dirContents = try? fm.contentsOfDirectory(atPath: absoluteDirPath) {
-                            for file in dirContents {
-                                guard !file.hasPrefix(".") else { continue }
-                                if file.hasSuffix(".conf") || file.hasSuffix(".cfg") {
-                                    let fullPath = (absoluteDirPath as NSString)
-                                        .appendingPathComponent(file)
-                                    var isDir: ObjCBool = false
-                                    if fm.fileExists(atPath: fullPath, isDirectory: &isDir),
-                                        !isDir.boolValue
-                                    {
-                                        files.append(fullPath)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        return Array(Set(files)).sorted()
-    }
-}
-
-private final class ProcessExitWaiter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var status: Int32?
-    private var continuation: CheckedContinuation<Int32, Never>?
-
-    func complete(_ terminationStatus: Int32) {
-        lock.lock()
-        guard status == nil else {
-            lock.unlock()
-            return
-        }
-        status = terminationStatus
-        let waiting = continuation
-        continuation = nil
-        lock.unlock()
-        waiting?.resume(returning: terminationStatus)
-    }
-
-    func value() async -> Int32 {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if let status {
-                lock.unlock()
-                continuation.resume(returning: status)
-            } else {
-                self.continuation = continuation
-                lock.unlock()
-            }
+        isBulkOperationRunning = false
+        await refreshServices()
+        if !failures.isEmpty {
+            actionFailure = ActionFailure(serviceName: nil, message: failures.joined(separator: "\n"))
         }
     }
-}
 
-private final class ConnectionState: @unchecked Sendable {
-    private let lock = NSLock()
-    private var didResume = false
-    private let continuation: CheckedContinuation<Bool, Never>
-    private let connection: NWConnection
-    fileprivate var timer: (any DispatchSourceTimer)?
-
-    init(continuation: CheckedContinuation<Bool, Never>, connection: NWConnection) {
-        self.continuation = continuation
-        self.connection = connection
+    private func execute(_ action: ServiceAction, on service: BrewService) async -> String? {
+        guard !pendingServices.contains(service.name) else { return nil }
+        pendingServices.insert(service.name)
+        lastUserAction[service.name] = Date()
+        defer {
+            pendingServices.remove(service.name)
+            lastUserAction[service.name] = Date()
+        }
+        do {
+            try await BrewCLI.perform(action, service: service.name, asRoot: service.isRoot)
+            return nil
+        } catch CommandError.cancelledByUser {
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
 
-    func resume(with result: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !didResume else { return }
-        didResume = true
-        timer?.cancel()
-        timer = nil
-        connection.cancel()
-        continuation.resume(returning: result)
+    // MARK: - Hidden services
+
+    func isHidden(_ service: BrewService) -> Bool { hiddenServiceNames.contains(service.name) }
+
+    func setHidden(_ hidden: Bool, for name: String) {
+        if hidden {
+            hiddenServiceNames.insert(name)
+        } else {
+            hiddenServiceNames.remove(name)
+        }
+        defaults.set(hiddenServiceNames.sorted(), forKey: SettingsKey.hiddenServices)
     }
 }

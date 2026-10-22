@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "Fermenter",
     platforms: [
-        .macOS(.v13)
+        .macOS(.v14)
     ],
     products: [
         .executable(name: "Fermenter", targets: ["Fermenter"])
@@ -14,10 +14,12 @@ let package = Package(
         .executableTarget(
             name: "Fermenter",
             dependencies: [],
-            path: "Sources/Fermenter",
-            swiftSettings: [
-                .enableUpcomingFeature("StrictConcurrency")
-            ]
-        )
+            path: "Sources/Fermenter"
+        ),
+        .testTarget(
+            name: "FermenterTests",
+            dependencies: ["Fermenter"],
+            path: "Tests/FermenterTests"
+        ),
     ]
 )
